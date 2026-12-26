@@ -1,0 +1,18 @@
+{
+  "cohort": "TCGA-LUAD",
+  "endpoint": "OS",
+  "split_mode": "patient",
+  "model": "mean_cox",
+  "n_patients": 40,
+  "n_events": 14,
+  "mean_c_index": 0.5619047619047619,
+  "std_c_index": 0.19607110330444008,
+  "oof_c_index": 0.43356643356643354,
+  "fold_c_indices": [
+    0.3333333333333333,
+    0.875,
+    0.5833333333333334,
+    0.6428571428571429,
+    0.375
+  ]
+}

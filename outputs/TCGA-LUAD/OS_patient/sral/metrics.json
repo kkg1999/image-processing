@@ -1,0 +1,19 @@
+{
+  "cohort": "TCGA-LUAD",
+  "endpoint": "OS",
+  "split_mode": "patient",
+  "model": "sral",
+  "n_patients": 40,
+  "n_events": 14,
+  "mean_c_index": 0.3529761904761905,
+  "std_c_index": 0.327789788011641,
+  "oof_c_index": 0.32867132867132864,
+  "fold_c_indices": [
+    1.0,
+    0.125,
+    0.16666666666666666,
+    0.2857142857142857,
+    0.1875
+  ],
+  "n_params": 479236
+}

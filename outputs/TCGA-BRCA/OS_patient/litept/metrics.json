@@ -1,0 +1,19 @@
+{
+  "cohort": "TCGA-BRCA",
+  "endpoint": "OS",
+  "split_mode": "patient",
+  "model": "litept",
+  "n_patients": 40,
+  "n_events": 10,
+  "mean_c_index": 0.5587301587301587,
+  "std_c_index": 0.32209317925868675,
+  "oof_c_index": 0.672,
+  "fold_c_indices": [
+    0.0,
+    0.5555555555555556,
+    0.6666666666666666,
+    0.5714285714285714,
+    1.0
+  ],
+  "n_params": 1714309
+}

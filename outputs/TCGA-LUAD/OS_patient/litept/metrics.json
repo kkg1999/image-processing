@@ -1,0 +1,19 @@
+{
+  "cohort": "TCGA-LUAD",
+  "endpoint": "OS",
+  "split_mode": "patient",
+  "model": "litept",
+  "n_patients": 40,
+  "n_events": 14,
+  "mean_c_index": 0.46964285714285714,
+  "std_c_index": 0.2145864292095542,
+  "oof_c_index": 0.3706293706293706,
+  "fold_c_indices": [
+    0.6666666666666666,
+    0.25,
+    0.3333333333333333,
+    0.7857142857142857,
+    0.3125
+  ],
+  "n_params": 1714309
+}

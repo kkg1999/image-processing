@@ -1,0 +1,15 @@
+{
+  "ext_cohort": "CPTAC_LUAD",
+  "ext_n_patients": 40,
+  "ext_n_events": 10,
+  "ext_mean_c_index": 0.49928057553956834,
+  "ext_std_c_index": 0.07604830404015382,
+  "ext_ensemble_c_index": 0.5,
+  "ext_fold_c_indices": [
+    0.5611510791366906,
+    0.5071942446043165,
+    0.5215827338129496,
+    0.35251798561151076,
+    0.5539568345323741
+  ]
+}
