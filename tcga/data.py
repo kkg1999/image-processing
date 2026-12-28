@@ -5,19 +5,20 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
-import shutil
-import urllib.request
 
 import h5py
 import numpy as np
 import pandas as pd
 import torch
 from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub.errors import HfHubHTTPError
 from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from torch.utils.data import Dataset
 
@@ -87,8 +88,8 @@ def download_tcga_cdr(data_dir: Path) -> Path:
     tmp = dest.with_suffix(".tsv.tmp")
     LOGGER.info("Downloading TCGA-CDR clinical survival table to %s ...", dest)
     req = urllib.request.Request(
-    TCGA_CDR_URL,
-    headers={"User-Agent": "Mozilla/5.0"},
+        TCGA_CDR_URL,
+        headers={"User-Agent": "Mozilla/5.0"},
     )
     with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
         shutil.copyfileobj(resp, out)
@@ -294,10 +295,59 @@ def list_remote_slides(hf_repo: str, prefix: str) -> List[str]:
     return sorted(f for f in all_files if f.startswith(prefix) and f.endswith(".h5"))
 
 
+def _download_one_with_retry(
+    repo_id: str,
+    filename: str,
+    local_dir: str,
+    repo_type: str = "dataset",
+    max_attempts: int = 3,
+    skip_log_path: Optional[Path] = None,
+) -> Optional[str]:
+    """Download one HF file, retrying 5xx/Xet CAS errors before skipping."""
+    err: Optional[Exception] = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return hf_hub_download(
+                repo_id=repo_id,
+                repo_type=repo_type,
+                filename=filename,
+                local_dir=local_dir,
+            )
+        except HfHubHTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status is not None and status < 500:
+                raise  # keep 401/403/404 failing loudly
+            err = exc
+        except RuntimeError as exc:
+            if not any(code in str(exc) for code in ("500", "502", "503", "504")):
+                raise
+            err = exc
+
+        if attempt < max_attempts:
+            wait = 2 ** attempt
+            LOGGER.warning(
+                "5xx error on %s; retrying in %ds (%d/%d)...",
+                filename,
+                wait,
+                attempt,
+                max_attempts,
+            )
+            time.sleep(wait)
+
+    LOGGER.warning("Skipping %s after %d failed 5xx attempts: %s", filename, max_attempts, err)
+    if skip_log_path is not None:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        clean_err = " ".join(str(err).split())
+        with open(skip_log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{ts}\t{filename}\t{clean_err}\n")
+    return None
+
+
 def _download_needed_h5(cfg: ExperimentConfig, remote_paths: List[str]) -> Dict[str, str]:
     """Idempotently cache only the required .h5 slide files from Hugging Face."""
     cache_dir = cfg.feature_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
+    skip_log_path = cache_dir / "skipped_h5.log"
 
     local_map: Dict[str, str] = {}
     for rp in remote_paths:
@@ -305,14 +355,53 @@ def _download_needed_h5(cfg: ExperimentConfig, remote_paths: List[str]) -> Dict[
         if expected_local.exists() and expected_local.stat().st_size > 0:
             local_map[rp] = str(expected_local)
         else:
-            downloaded = hf_hub_download(
+            downloaded = _download_one_with_retry(
                 repo_id=cfg.hf_repo,
                 filename=rp,
                 repo_type="dataset",
                 local_dir=str(cache_dir),
+                skip_log_path=skip_log_path,
             )
-            local_map[rp] = str(Path(downloaded))
+            if downloaded is not None:
+                local_map[rp] = str(Path(downloaded))
     return local_map
+
+
+def _attach_local_paths_and_filter(
+    manifest: pd.DataFrame,
+    local_map: Dict[str, str],
+    label: str,
+) -> pd.DataFrame:
+    """Keep only cached slides and drop patients with zero remaining slides."""
+    kept_rows = []
+    dropped_patients: List[str] = []
+    dropped_slides: List[str] = []
+
+    for row in manifest.to_dict(orient="records"):
+        remote_list = row["remote_paths"].split("|")
+        ok_remote = [rp for rp in remote_list if rp in local_map]
+        bad_remote = [rp for rp in remote_list if rp not in local_map]
+        dropped_slides.extend(bad_remote)
+
+        if not ok_remote:
+            dropped_patients.append(str(row["patient_id"]))
+            continue
+
+        row["remote_paths"] = "|".join(ok_remote)
+        row["local_paths"] = "|".join(local_map[rp] for rp in ok_remote)
+        row["n_slides"] = len(ok_remote)
+        kept_rows.append(row)
+
+    if dropped_slides:
+        LOGGER.warning(
+            "[%s] Excluded %d unavailable slide(s); dropped %d patient(s) with no remaining slides%s.",
+            label,
+            len(dropped_slides),
+            len(dropped_patients),
+            f": {dropped_patients}" if dropped_patients else "",
+        )
+
+    return pd.DataFrame(kept_rows).reset_index(drop=True)
 
 
 def event_stratified_subsample(
@@ -454,9 +543,6 @@ def prepare_cohort_manifest(cfg: ExperimentConfig, cohort: str) -> Tuple[pd.Data
     manifest = event_stratified_subsample(
         manifest, max_samples=cfg.max_samples, n_folds=cfg.n_folds, seed=cfg.seed
     )
-    manifest = assign_cv_folds(
-        manifest, n_folds=cfg.n_folds, split_mode=cfg.split_mode, seed=cfg.seed
-    )
 
     needed_remote = [rp for rps in manifest["remote_paths"] for rp in rps.split("|")]
     LOGGER.info(
@@ -468,8 +554,12 @@ def prepare_cohort_manifest(cfg: ExperimentConfig, cohort: str) -> Tuple[pd.Data
         endpoint,
     )
     local_map = _download_needed_h5(cfg, needed_remote)
-    manifest["local_paths"] = manifest["remote_paths"].map(
-        lambda rps: "|".join(local_map[rp] for rp in rps.split("|"))
+    manifest = _attach_local_paths_and_filter(manifest, local_map, label=norm_cohort)
+    if manifest.empty:
+        raise RuntimeError(f"All slides failed to download for {norm_cohort}.")
+
+    manifest = assign_cv_folds(
+        manifest, n_folds=cfg.n_folds, split_mode=cfg.split_mode, seed=cfg.seed
     )
     return manifest, endpoint
 
@@ -539,9 +629,14 @@ def prepare_cptac_external_manifest(
         int(manifest["event"].sum()),
     )
     local_map = _download_needed_h5(cfg, needed_remote)
-    manifest["local_paths"] = manifest["remote_paths"].map(
-        lambda rps: "|".join(local_map[rp] for rp in rps.split("|"))
-    )
+    manifest = _attach_local_paths_and_filter(manifest, local_map, label=f"External {cptac_cohort}")
+    if manifest.empty:
+        LOGGER.warning(
+            "[%s -> %s] All external CPTAC slides failed to download.",
+            tcga_cohort,
+            cptac_cohort,
+        )
+        return None
     return manifest, cptac_cohort
 
 
@@ -580,7 +675,6 @@ def load_patient_bag(local_paths: List[Path]) -> Tuple[np.ndarray, np.ndarray]:
     return features, coords
 
 
-
 def infer_feature_dim(manifest: pd.DataFrame) -> int:
     """Inspect the first cached .h5 file to determine patch embedding dimensionality."""
     first_path = Path(manifest.iloc[0]["local_paths"].split("|")[0])
@@ -596,6 +690,7 @@ def compute_mean_pooled_matrix(manifest: pd.DataFrame) -> np.ndarray:
         feats, _ = load_patient_bag(paths)
         pooled.append(feats.mean(axis=0))
     return np.stack(pooled, axis=0).astype(np.float64)
+
 
 def compute_rff_kme_matrix(
     manifest: pd.DataFrame,
@@ -630,7 +725,6 @@ def compute_rff_kme_matrix(
         kmes.append((acc / float(max(1, n_patches))) * scale)
 
     return np.stack(kmes, axis=0).astype(np.float64)
-
 
 
 class WSISurvivalBagDataset(Dataset):
@@ -674,4 +768,3 @@ class WSISurvivalBagDataset(Dataset):
             "time": float(row["time"]),
             "patient_id": str(row["patient_id"]),
         }
-
