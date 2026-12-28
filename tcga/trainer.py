@@ -18,13 +18,20 @@ from .config import ExperimentConfig, atomic_write_text, select_device, set_seed
 from .data import (
     WSISurvivalBagDataset,
     compute_mean_pooled_matrix,
+    compute_rff_kme_matrix,
     infer_feature_dim,
     split_dev_train_val,
 )
 from .losses import NLLSurvLoss, assign_time_bins, fit_time_bins, hazards_to_risk
 from .metrics import concordance_index
-from .models import MeanPoolRidgeCox, build_deep_model, count_parameters
-
+from .models import (
+    MODEL_LAYERS,
+    HistoKernelRidgeCox,
+    MeanPoolRidgeCox,
+    build_deep_model,
+    count_parameters,
+    sample_multiscale_rff,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -41,11 +48,10 @@ def _run_mean_cox_fold(
     fold_dir: Path,
     cfg: ExperimentConfig,
 ) -> Tuple[pd.DataFrame, float]:
-    """Train Model 0 (Mean-Pool Ridge Cox) on 64% Train / 16% Inner-Val, test on 20% Test."""
+    """Train Model 1A (Mean-Pool Ridge Cox) on 64% Train / 16% Inner-Val, test on 20% Test."""
     dev_df = manifest[manifest["fold"] != fold].copy()
     test_mask = manifest["fold"].to_numpy() == fold
 
-    # Split dev indices into inner train (64% total) and inner val (16% total).
     dev_df = dev_df.assign(_orig_idx=np.flatnonzero(~test_mask))
     tr_df, val_df = split_dev_train_val(
         dev_df, cfg.inner_val_splits, cfg.split_mode, seed=cfg.seed + fold
@@ -55,7 +61,6 @@ def _run_mean_cox_fold(
     dev_idx = dev_df["_orig_idx"].to_numpy()
     test_idx = np.flatnonzero(test_mask)
 
-    # Select L2 penalty strictly on the 16% Inner-Val split.
     inner_scaler = StandardScaler()
     X_tr = inner_scaler.fit_transform(X_all[tr_idx])
     X_val = inner_scaler.transform(X_all[val_idx])
@@ -72,7 +77,6 @@ def _run_mean_cox_fold(
                 best_val_c = c_val
                 best_l2 = l2
 
-    # Refit on the full 80% dev fold with the selected L2 and score the untouched 20% Test fold.
     scaler = StandardScaler()
     X_dev = scaler.fit_transform(X_all[dev_idx])
     X_test = scaler.transform(X_all[test_idx])
@@ -86,7 +90,6 @@ def _run_mean_cox_fold(
     test_risks = final_model.predict_risk(X_test)
     test_c = concordance_index(t_test, test_risks, e_test)
 
-    # Persist fold model + scaler + train risk stats for zero-shot CPTAC external evaluation.
     fold_dir.mkdir(parents=True, exist_ok=True)
     np.savez(
         fold_dir / "mean_cox_model.npz",
@@ -96,6 +99,82 @@ def _run_mean_cox_fold(
         train_risk_mean=np.array(train_mean, dtype=np.float64),
         train_risk_std=np.array(train_std, dtype=np.float64),
         best_l2=np.array(best_l2, dtype=np.float64),
+    )
+
+    pred_df = manifest.loc[test_idx, ["patient_id", "tss", "time", "event", "fold"]].copy()
+    pred_df["risk"] = test_risks
+    pred_df["risk_z"] = _standardize_with_train_stats(test_risks, train_mean, train_std)
+    return pred_df, float(test_c)
+
+
+def _run_histokernel_fold(
+    X_kme: np.ndarray,
+    rff_w: np.ndarray,
+    rff_b: np.ndarray,
+    manifest: pd.DataFrame,
+    fold: int,
+    fold_dir: Path,
+    cfg: ExperimentConfig,
+) -> Tuple[pd.DataFrame, float]:
+    """Train Model 2E (HistoKernel RBF-MMD Ridge Cox) on 64/16/20 with zero leakage."""
+    dev_df = manifest[manifest["fold"] != fold].copy()
+    test_mask = manifest["fold"].to_numpy() == fold
+
+    dev_df = dev_df.assign(_orig_idx=np.flatnonzero(~test_mask))
+    tr_df, val_df = split_dev_train_val(
+        dev_df, cfg.inner_val_splits, cfg.split_mode, seed=cfg.seed + fold
+    )
+    tr_idx = tr_df["_orig_idx"].to_numpy()
+    val_idx = val_df["_orig_idx"].to_numpy()
+    dev_idx = dev_df["_orig_idx"].to_numpy()
+    test_idx = np.flatnonzero(test_mask)
+
+    KME_tr, KME_val = X_kme[tr_idx], X_kme[val_idx]
+    t_tr, e_tr = manifest.loc[tr_idx, "time"].to_numpy(), manifest.loc[tr_idx, "event"].to_numpy()
+    t_val, e_val = manifest.loc[val_idx, "time"].to_numpy(), manifest.loc[val_idx, "event"].to_numpy()
+
+    # Estimate median squared MMD strictly on the 64% inner training split.
+    sq_mmd_tr = HistoKernelRidgeCox.squared_mmd(KME_tr, KME_tr)
+    off_diag = sq_mmd_tr[np.triu_indices(sq_mmd_tr.shape[0], k=1)]
+    pos_dists = off_diag[off_diag > 0.0]
+    median_sq_mmd = float(np.median(pos_dists)) if pos_dists.size > 0 else 1.0
+    sigma_grid = [float(m) / max(median_sq_mmd, 1e-6) for m in cfg.histokernel_sigma_mults]
+
+    best_sigma = sigma_grid[0]
+    best_l2 = cfg.cox_l2_grid[0]
+    best_val_c = -1.0
+    if e_tr.sum() >= 1 and e_val.sum() >= 1:
+        for sigma in sigma_grid:
+            for l2 in cfg.cox_l2_grid:
+                model = HistoKernelRidgeCox(sigma=sigma, l2_penalty=l2).fit(KME_tr, t_tr, e_tr)
+                c_val = concordance_index(t_val, model.predict_risk(KME_val), e_val)
+                if not math.isnan(c_val) and c_val > best_val_c:
+                    best_val_c = c_val
+                    best_sigma = sigma
+                    best_l2 = l2
+
+    KME_dev, KME_test = X_kme[dev_idx], X_kme[test_idx]
+    t_dev, e_dev = manifest.loc[dev_idx, "time"].to_numpy(), manifest.loc[dev_idx, "event"].to_numpy()
+    t_test, e_test = manifest.loc[test_idx, "time"].to_numpy(), manifest.loc[test_idx, "event"].to_numpy()
+
+    final_model = HistoKernelRidgeCox(sigma=best_sigma, l2_penalty=best_l2).fit(KME_dev, t_dev, e_dev)
+    dev_risks = final_model.predict_risk(KME_dev)
+    train_mean, train_std = float(np.mean(dev_risks)), float(np.std(dev_risks))
+
+    test_risks = final_model.predict_risk(KME_test)
+    test_c = concordance_index(t_test, test_risks, e_test)
+
+    fold_dir.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        fold_dir / "histokernel_model.npz",
+        support_kme=final_model.support_kme_,
+        alpha=final_model.alpha_,
+        sigma=np.array(best_sigma, dtype=np.float64),
+        best_l2=np.array(best_l2, dtype=np.float64),
+        rff_w=rff_w,
+        rff_b=rff_b,
+        train_risk_mean=np.array(train_mean, dtype=np.float64),
+        train_risk_std=np.array(train_std, dtype=np.float64),
     )
 
     pred_df = manifest.loc[test_idx, ["patient_id", "tss", "time", "event", "fold"]].copy()
@@ -148,7 +227,7 @@ def _run_deep_mil_fold(
     cfg: ExperimentConfig,
     device: torch.device,
 ) -> Tuple[pd.DataFrame, float]:
-    """Train Model 1/2B on 64% Train, early-stop on 16% Inner-Val, score 20% Internal Test."""
+    """Train deep MIL models on 64% Train, early-stop on 16% Inner-Val, score 20% Test."""
     set_seed(cfg.seed + fold)
 
     dev_df = manifest[manifest["fold"] != fold].reset_index(drop=True)
@@ -157,7 +236,6 @@ def _run_deep_mil_fold(
         dev_df, cfg.inner_val_splits, cfg.split_mode, seed=cfg.seed + fold
     )
 
-    # Fit discrete survival bin edges strictly on the 64% Train split.
     bin_edges = fit_time_bins(
         train_df["time"].to_numpy(), train_df["event"].to_numpy(), n_bins=cfg.n_bins
     )
@@ -201,7 +279,6 @@ def _run_deep_mil_fold(
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
 
-    # Select best checkpoint strictly by lowest Inner-Val NLL loss (smooth on small cohorts).
     best_val_loss = float("inf")
     epochs_no_improve = 0
     ckpt_path = fold_dir / "best_model.pt"
@@ -220,8 +297,11 @@ def _run_deep_mil_fold(
 
             logits, _ = model(feats, coords=coords)
             loss = criterion(logits, bin_label, event)
+
             if cfg.sral_aux_weight > 0.0 and hasattr(model, "compute_aux_loss"):
                 loss = loss + cfg.sral_aux_weight * model.compute_aux_loss(feats)
+            if cfg.acmil_aux_weight > 0.0 and hasattr(model, "pop_branch_aux_loss"):
+                loss = loss + cfg.acmil_aux_weight * model.pop_branch_aux_loss(criterion, bin_label, event)
 
             (loss / accum).backward()
             running_loss += float(loss.item())
@@ -257,7 +337,6 @@ def _run_deep_mil_fold(
                 LOGGER.info("  [fold %d] Early stopping triggered at epoch %d.", fold, epoch)
                 break
 
-    # Reload best inner-val checkpoint, compute train risk stats, and evaluate untouched Internal Test once.
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     model.load_state_dict(ckpt["model_state"])
 
@@ -288,12 +367,23 @@ def run_cohort_model(
     metrics_path = run_dir / "metrics.json"
     if cfg.resume and metrics_path.exists():
         LOGGER.info("[%s | %s] Loading cached internal CV result from %s", cohort, model_name, metrics_path)
-        return json.loads(metrics_path.read_text(encoding="utf-8"))
+        cached = json.loads(metrics_path.read_text(encoding="utf-8"))
+        cached.setdefault("layer", MODEL_LAYERS.get(model_name, ""))
+        return cached
 
     run_dir.mkdir(parents=True, exist_ok=True)
     device = select_device(cfg.device)
     in_dim = infer_feature_dim(manifest)
+
     X_mean = compute_mean_pooled_matrix(manifest) if model_name == "mean_cox" else None
+    X_kme = None
+    rff_w = None
+    rff_b = None
+    if model_name == "histokernel":
+        rff_w, rff_b = sample_multiscale_rff(
+            in_dim=in_dim, rff_dim=cfg.histokernel_rff_dim, seed=cfg.seed
+        )
+        X_kme = compute_rff_kme_matrix(manifest, rff_w, rff_b)
 
     fold_c_indices: List[float] = []
     oof_frames: List[pd.DataFrame] = []
@@ -313,6 +403,11 @@ def run_cohort_model(
             if model_name == "mean_cox":
                 assert X_mean is not None
                 pred_df, fold_c = _run_mean_cox_fold(X_mean, manifest, fold, fold_dir, cfg)
+            elif model_name == "histokernel":
+                assert X_kme is not None and rff_w is not None and rff_b is not None
+                pred_df, fold_c = _run_histokernel_fold(
+                    X_kme, rff_w, rff_b, manifest, fold, fold_dir, cfg
+                )
             else:
                 pred_df, fold_c = _run_deep_mil_fold(
                     model_name, manifest, fold, in_dim, fold_dir, cfg, device
@@ -332,6 +427,9 @@ def run_cohort_model(
 
     if model_name == "mean_cox":
         n_params = int(in_dim)
+    elif model_name == "histokernel":
+        # Number of learned dual RKHS weights alpha per dev fold.
+        n_params = int(round(len(manifest) * (cfg.n_folds - 1) / cfg.n_folds))
     else:
         n_params = count_parameters(
             build_deep_model(model_name, in_dim=in_dim, n_bins=cfg.n_bins, hidden_dim=cfg.hidden_dim, dropout=cfg.dropout)
@@ -341,6 +439,7 @@ def run_cohort_model(
         "cohort": cohort,
         "endpoint": endpoint,
         "split_mode": cfg.split_mode,
+        "layer": MODEL_LAYERS.get(model_name, ""),
         "model": model_name,
         "n_patients": int(len(manifest)),
         "n_events": int(manifest["event"].sum()),
@@ -352,9 +451,10 @@ def run_cohort_model(
     }
     atomic_write_text(metrics_path, json.dumps(summary, indent=2))
     LOGGER.info(
-        "[%s | %s] Internal Test -> Mean C-index: %.4f ± %.4f | OOF C-index: %.4f",
+        "[%s | %s (%s)] Internal Test -> Mean C-index: %.4f ± %.4f | OOF C-index: %.4f",
         cohort,
         model_name,
+        summary["layer"],
         summary["mean_c_index"],
         summary["std_c_index"],
         summary["oof_c_index"],
@@ -388,9 +488,14 @@ def evaluate_external_cptac(
     events = cptac_manifest["event"].to_numpy(dtype=np.int64)
 
     X_ext_mean = compute_mean_pooled_matrix(cptac_manifest) if model_name == "mean_cox" else None
+    X_ext_kme = None
+    if model_name == "histokernel":
+        fold0_state = np.load(run_dir / "fold_0" / "histokernel_model.npz")
+        X_ext_kme = compute_rff_kme_matrix(cptac_manifest, fold0_state["rff_w"], fold0_state["rff_b"])
+
     ext_loader = (
         DataLoader(WSISurvivalBagDataset(cptac_manifest, max_patches=None), batch_size=1, shuffle=False, num_workers=0)
-        if model_name != "mean_cox"
+        if model_name not in {"mean_cox", "histokernel"}
         else None
     )
 
@@ -407,6 +512,14 @@ def evaluate_external_cptac(
                 state["scaler_scale"] == 0.0, 1.0, state["scaler_scale"]
             )
             raw_risks = X_scaled @ state["coef"]
+            train_mean = float(state["train_risk_mean"])
+            train_std = float(state["train_risk_std"])
+        elif model_name == "histokernel":
+            assert X_ext_kme is not None
+            state = np.load(fold_dir / "histokernel_model.npz")
+            sq_mmd = HistoKernelRidgeCox.squared_mmd(X_ext_kme, state["support_kme"])
+            K_ext = np.exp(-float(state["sigma"]) * sq_mmd)
+            raw_risks = K_ext @ state["alpha"]
             train_mean = float(state["train_risk_mean"])
             train_std = float(state["train_risk_std"])
         else:
@@ -432,7 +545,6 @@ def evaluate_external_cptac(
         pred_table[f"risk_fold_{fold}"] = raw_risks
         pred_table[f"risk_z_fold_{fold}"] = risk_z
 
-    # Ensemble risk = mean of training-standardized fold risk predictions per CPTAC patient.
     ensemble_risk = np.mean(np.stack(fold_risk_z_matrix, axis=0), axis=0)
     ensemble_c = concordance_index(times, ensemble_risk, events)
     pred_table["ensemble_risk_z"] = ensemble_risk

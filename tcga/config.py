@@ -40,7 +40,7 @@ PFI_RECOMMENDED_COHORTS = frozenset(
 TCGA_TO_CPTAC_MAP: Dict[str, str] = {
     "TCGA-KIRC": "CPTAC_CCRCC",
     "TCGA-LUAD": "CPTAC_LUAD",
-    "TCGA-HNSC": "CPTAC_HNSC",
+    "TCGA-HNSC": "CPTAC_HNSCC",
     "TCGA-PAAD": "CPTAC_PDA",
     "TCGA-LUSC": "CPTAC_LSCC",
     "TCGA-GBM": "CPTAC_GBM",
@@ -113,7 +113,20 @@ class ExperimentConfig:
     cohorts: List[str] = field(
         default_factory=lambda: ["TCGA-KIRC", "TCGA-LUAD", "TCGA-HNSC", "TCGA-PAAD", "TCGA-LUSC"]
     )
-    models: List[str] = field(default_factory=lambda: ["mean_cox", "abmil", "transmil", "sral", "pointmlp", "litept"])
+    models: List[str] = field(
+        default_factory=lambda: [
+            "mean_cox",
+            "abmil",
+            "transmil",
+            "s4mil",
+            "acmil",
+            "wikg",
+            "histokernel",
+            "sral",
+            "pointmlp",
+            "litept",
+        ]
+    )
     hf_repo: str = DEFAULT_HF_REPO
     endpoint: str = "OS"            # Use "OS" for matched TCGA -> CPTAC external validation
     split_mode: str = "patient"     # "patient" or "site_preserved"
@@ -130,6 +143,7 @@ class ExperimentConfig:
     n_bins: int = 4
     nll_alpha: float = 0.15
     sral_aux_weight: float = 0.1
+    acmil_aux_weight: float = 0.5
     hidden_dim: int = 256
     dropout: float = 0.25
     max_patches_train: int = 2048
@@ -139,6 +153,8 @@ class ExperimentConfig:
     weight_decay: float = 1e-3
     grad_accum_steps: int = 16
     cox_l2_grid: List[float] = field(default_factory=lambda: [1e-2, 1e-1, 1.0, 10.0, 100.0])
+    histokernel_rff_dim: int = 1536
+    histokernel_sigma_mults: List[float] = field(default_factory=lambda: [0.25, 1.0, 4.0])
 
     # Runtime & paths
     data_dir: Path = Path("data")

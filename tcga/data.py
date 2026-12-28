@@ -597,6 +597,41 @@ def compute_mean_pooled_matrix(manifest: pd.DataFrame) -> np.ndarray:
         pooled.append(feats.mean(axis=0))
     return np.stack(pooled, axis=0).astype(np.float64)
 
+def compute_rff_kme_matrix(
+    manifest: pd.DataFrame,
+    rff_w: np.ndarray,
+    rff_b: np.ndarray,
+    chunk_size: int = 4096,
+) -> np.ndarray:
+    """Compute one multi-scale RFF Kernel Mean Embedding per patient for Model 2E (HistoKernel).
+
+    Patches are L2-normalized independently per patch before applying the deterministic
+    RFF map, ensuring zero leakage across TCGA folds or external CPTAC slides while
+    keeping memory bounded on large multi-slide patients.
+    """
+    rff_dim = int(rff_b.shape[0])
+    scale = float(np.sqrt(2.0 / rff_dim))
+    kmes: List[np.ndarray] = []
+
+    for local_str in manifest["local_paths"]:
+        paths = [Path(p) for p in local_str.split("|")]
+        feats, _ = load_patient_bag(paths)
+        n_patches = feats.shape[0]
+
+        acc = np.zeros(rff_dim, dtype=np.float64)
+        for start in range(0, n_patches, chunk_size):
+            end = min(start + chunk_size, n_patches)
+            block = feats[start:end]
+            norms = np.linalg.norm(block, axis=1, keepdims=True)
+            block_n = block / np.maximum(norms, 1e-8)
+            proj = block_n @ rff_w + rff_b
+            acc += np.cos(proj, dtype=np.float32).sum(axis=0, dtype=np.float64)
+
+        kmes.append((acc / float(max(1, n_patches))) * scale)
+
+    return np.stack(kmes, axis=0).astype(np.float64)
+
+
 
 class WSISurvivalBagDataset(Dataset):
     """PyTorch Dataset streaming per-patient pre-extracted WSI bags from HDF5."""

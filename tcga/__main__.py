@@ -11,6 +11,7 @@ import pandas as pd
 
 from .config import ExperimentConfig, normalize_cohort_name, select_device, set_seed
 from .data import prepare_cohort_manifest, prepare_cptac_external_manifest
+from .models import ALL_MODEL_NAMES, MODEL_LAYERS
 from .trainer import evaluate_external_cptac, run_cohort_model
 
 
@@ -28,9 +29,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--models",
         nargs="+",
-        default=["mean_cox", "abmil", "transmil", "sral", "pointmlp", "litept"],
-        choices=["mean_cox", "abmil", "transmil", "sral", "pointmlp", "litept"],
-        help="Models to benchmark per cohort.",
+        default=list(ALL_MODEL_NAMES),
+        choices=list(ALL_MODEL_NAMES),
+        help="Models to benchmark per cohort (Layers 1A-1B, 2A-2E, 3A-3C).",
     )
     parser.add_argument(
         "--endpoint",
@@ -66,6 +67,18 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=0.1,
         help="Weight for SRAL adversarial perturbation auxiliary loss (set 0.0 to ablate).",
+    )
+    parser.add_argument(
+        "--acmil-aux-weight",
+        type=float,
+        default=0.5,
+        help="Weight for ACMIL multi-branch survival + attention diversity loss (set 0.0 to ablate).",
+    )
+    parser.add_argument(
+        "--histokernel-rff-dim",
+        type=int,
+        default=1536,
+        help="Total Random Fourier Feature dimensionality for HistoKernel across 3 RBF scales.",
     )
     parser.add_argument("--n-folds", type=int, default=5)
     parser.add_argument("--epochs", type=int, default=25)
@@ -119,6 +132,8 @@ def main() -> None:
         seed=args.seed,
         resume=not args.no_resume,
         sral_aux_weight=args.sral_aux_weight,
+        acmil_aux_weight=args.acmil_aux_weight,
+        histokernel_rff_dim=args.histokernel_rff_dim,
     )
 
     configure_logging(cfg.output_dir)
@@ -160,6 +175,8 @@ def main() -> None:
             all_results.append(summary)
 
     summary_df = pd.DataFrame(all_results)
+    if "layer" not in summary_df.columns:
+        summary_df["layer"] = summary_df["model"].map(MODEL_LAYERS)
     summary_path = cfg.output_dir / "benchmark_summary.csv"
     summary_df.to_csv(summary_path, index=False)
 
@@ -167,6 +184,7 @@ def main() -> None:
         "cohort",
         "endpoint",
         "split_mode",
+        "layer",
         "model",
         "n_params",
         "n_patients",
