@@ -187,14 +187,19 @@ def main() -> None:
         "layer",
         "model",
         "n_params",
-        "n_patients",
-        "n_events",
         "mean_c_index",
         "std_c_index",
         "oof_c_index",
+        "oof_uno_c",
+        "oof_ibs",
+        "train_time_sec",
+        "infer_ms_per_slide",
     ]
     if "ext_ensemble_c_index" in summary_df.columns:
-        display_cols.extend(["ext_cohort", "ext_n_patients", "ext_mean_c_index", "ext_ensemble_c_index"])
+        display_cols.extend(
+            ["ext_cohort", "ext_ensemble_c_index", "ext_uno_c", "ext_ibs"]
+        )
+    display_cols = [c for c in display_cols if c in summary_df.columns]
 
     logging.info("\n%s", summary_df[display_cols].to_string(index=False))
     logging.info("Saved unified benchmark table to %s", summary_path)
